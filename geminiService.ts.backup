@@ -1,0 +1,282 @@
+/// <reference types="vite/client" />
+
+import { GoogleGenerativeAI } from '@google/generative-ai';
+import { CommandParseResult, Product, Transaction, StockBatch } from "./types";
+
+const API_KEY = import.meta.env.VITE_GEMINI_API_KEY;
+
+// Lazy initialization for better performance
+let genAI: GoogleGenerativeAI | null = null;
+let flashModel: any = null;
+let proModel: any = null;
+
+// Initialize Gemini AI with error handling
+const initializeGemini = () => {
+  if (!API_KEY) {
+    console.warn('Gemini API key not found. AI features will be limited.');
+    return null;
+  }
+
+  if (!genAI) {
+    genAI = new GoogleGenerativeAI(API_KEY);
+    console.log('✅ Gemini AI initialized successfully');
+  }
+
+  return genAI;
+};
+
+// Get optimized Flash model for fast responses (< 400ms)
+const getFlashModel = () => {
+  if (!flashModel) {
+    const ai = initializeGemini();
+    if (!ai) return null;
+
+    flashModel = ai.getGenerativeModel({
+      model: 'gemini-1.5-flash',
+      generationConfig: {
+        temperature: 0.7,
+        topK: 40,
+        topP: 0.95,
+        maxOutputTokens: 1024, // Faster responses
+      },
+    });
+    console.log('⚡ Flash model ready (optimized for speed)');
+  }
+  return flashModel;
+};
+
+// Get Pro model for complex analysis
+const getProModel = () => {
+  if (!proModel) {
+    const ai = initializeGemini();
+    if (!ai) return null;
+
+    proModel = ai.getGenerativeModel({
+      model: 'gemini-1.5-pro',
+      generationConfig: {
+        temperature: 0.9,
+        topK: 64,
+        topP: 0.95,
+        maxOutputTokens: 8192, // Deep analysis
+      },
+    });
+    console.log('🧠 Pro model ready (optimized for accuracy)');
+  }
+  return proModel;
+};
+
+// Parse voice commands with FAST Flash model
+export const parseVoiceCommand = async (text: string): Promise<any> => {
+  const model = getFlashModel();
+  if (!model) {
+    return { action: 'error', message: 'AI service unavailable' };
+  }
+
+  const prompt = `You are a surgical inventory AI assistant. Parse this voice command and return ONLY a JSON object (no markdown, no explanation).
+
+Command: "${text}"
+
+Return format:
+{
+  "action": "search" | "add" | "update" | "locate" | "recall" | "report" | "unknown",
+  "entity": "product" | "batch" | "delivery" | "quotation",
+  "params": { relevant parameters },
+  "confidence": 0.0-1.0
+}
+
+Examples:
+- "Find scalpel batch 2024-001" → {"action":"locate","entity":"batch","params":{"batchId":"2024-001"},"confidence":0.95}
+- "Add 50 forceps to inventory" → {"action":"add","entity":"product","params":{"name":"forceps","quantity":50},"confidence":0.9}
+
+Parse now:`;
+
+  try {
+    console.time('⚡ Voice parsing');
+    const result = await model.generateContent(prompt);
+    const response = result.response.text();
+    console.timeEnd('⚡ Voice parsing');
+
+    // Extract JSON from response
+    const jsonMatch = response.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      return JSON.parse(jsonMatch[0]);
+    }
+
+    return { action: 'unknown', message: 'Could not parse command', confidence: 0.3 };
+  } catch (error) {
+    console.error('Voice parsing error:', error);
+    return { action: 'error', message: 'Parsing failed', confidence: 0.0 };
+  }
+};
+
+export const getDHRSummary = async (batch: StockBatch): Promise<string> => {
+  const ai = getAI();
+  const response = await ai.models.generateContent({
+    model: 'gemini-3-pro-preview',
+    contents: `Generate a formal Device History Record (DHR) summary for this surgical batch: ${JSON.stringify(batch)}. 
+    Include raw material lineage, stage timestamps, and QC sign-offs. Tone: Regulatory compliant.`,
+    config: {
+      thinkingConfig: { thinkingBudget: 32768 }
+    }
+  });
+  return response.text || "Failed to generate DHR summary.";
+};
+
+// Fast inventory analysis with Flash model
+export const analyzeInventory = async (products: Product[]): Promise<string> => {
+  const model = getFlashModel();
+  if (!model) {
+    return 'AI analysis unavailable. Please check API configuration.';
+  }
+
+  // Optimize data for faster processing
+  const summary = {
+    total: products.length,
+    lowStock: products.filter(p => p.stock < p.reorderPoint).length,
+    outOfStock: products.filter(p => p.stock === 0).length,
+    totalValue: products.reduce((sum, p) => sum + (p.stock * p.price), 0),
+    categories: [...new Set(products.map(p => p.category))].length,
+    topProducts: products
+      .sort((a, b) => (b.stock * b.price) - (a.stock * a.price))
+      .slice(0, 5)
+      .map(p => ({ name: p.name, value: p.stock * p.price }))
+  };
+
+  const prompt = `Analyze this surgical inventory data and provide 3-4 KEY actionable insights (max 150 words):
+
+Data Summary:
+- Total Products: ${summary.total}
+- Low Stock Items: ${summary.lowStock}
+- Out of Stock: ${summary.outOfStock}
+- Total Inventory Value: $${summary.totalValue.toLocaleString()}
+- Categories: ${summary.categories}
+- Top 5 Products by Value: ${summary.topProducts.map(p => `${p.name} ($${p.value.toLocaleString()})`).join(', ')}
+
+Focus on: urgent actions, optimization opportunities, risk areas.
+Format: Bullet points, concise, actionable.`;
+
+  try {
+    console.time('⚡ Inventory analysis');
+    const result = await model.generateContent(prompt);
+    const analysis = result.response.text();
+    console.timeEnd('⚡ Inventory analysis');
+    return analysis;
+  } catch (error) {
+    console.error('Inventory analysis error:', error);
+    return 'Analysis failed. Please try again.';
+  }
+};
+
+export const analyzeWIPBottlenecks = async (batches: StockBatch[]): Promise<string> => {
+  const ai = getAI();
+  const response = await ai.models.generateContent({
+    model: 'gemini-3-pro-preview',
+    contents: `Analyze these Work-In-Progress (WIP) batches and identify production bottlenecks: ${JSON.stringify(batches)}. Provide actionable insights for a floor manager.`,
+    config: {
+      thinkingConfig: { thinkingBudget: 32768 }
+    }
+  });
+  return response.text || "No insights available.";
+};
+
+export const getStrategicFactoryReport = async (data: { products: Product[], wip: StockBatch[], txs: Transaction[] }): Promise<string> => {
+  const ai = getAI();
+  const response = await ai.models.generateContent({
+    model: 'gemini-3-pro-preview',
+    contents: `Perform a deep reasoning analysis of our entire manufacturing operation. 
+    Context:
+    Products: ${JSON.stringify(data.products.length)} units in catalog.
+    WIP: ${JSON.stringify(data.wip)}
+    Sales Velocity: ${JSON.stringify(data.txs.slice(0, 5))}
+    
+    Objective: Identify hidden inefficiencies, predict supply chain shocks, and recommend a 30-day strategy.`,
+    config: {
+      thinkingConfig: { thinkingBudget: 32768 }
+    }
+  });
+  return response.text || "Strategic report generation failed.";
+};
+
+export const generateRecallNotice = async (batchId: string, reason: string): Promise<{ whatsapp: string; email: string }> => {
+  const ai = getAI();
+  const response = await ai.models.generateContent({
+    model: 'gemini-3-flash-preview',
+    contents: `Draft a professional medical recall notification for Batch ID: ${batchId}. Reason: ${reason}. Return JSON with "whatsapp" and "email" keys.`,
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          whatsapp: { type: Type.STRING },
+          email: { type: Type.STRING }
+        }
+      }
+    }
+  });
+  return JSON.parse(response.text || '{"whatsapp": "", "email": ""}');
+};
+
+export const getProductionForecast = async (transactions: Transaction[], products: Product[]): Promise<string> => {
+  const ai = getAI();
+  const response = await ai.models.generateContent({
+    model: 'gemini-3-pro-preview',
+    contents: `Based on current inventory levels and past 30 days of sales: ${JSON.stringify({ transactions: transactions.length, stock: products.length })}, predict production demand for the next 30 days. Be specific about which instruments need scaling.`,
+    config: {
+      thinkingConfig: { thinkingBudget: 32768 }
+    }
+  });
+  return response.text || "Forecasting unavailable.";
+};
+
+export const getAdvisorResponse = async (
+  query: string,
+  context: { products: Product[], transactions: Transaction[] },
+  deepThinking: boolean = false
+): Promise<string> => {
+  const contextPrompt = `
+    Context:
+    Products: ${JSON.stringify(context.products.map(p => ({ name: p.name, stock: p.stock, cat: p.category, loc: p.warehouseLocation, wdid: p.warehouseIdentity })))}
+    Recent Sales: ${context.transactions.length}
+    User Query: "${query}"
+    
+    If asked where a product is, provide its WDID and precise Aisle/Rack location.
+  `;
+
+  const ai = getAI();
+  const response = await ai.models.generateContent({
+    model: 'gemini-3-pro-preview',
+    contents: contextPrompt,
+    config: {
+      systemInstruction: "You are SurgiFlow AI. Expert in manufacturing, compliance, and logistics. Be brief, professional, and data-driven. Always provide exact warehouse coordinates (WDID) when asked about item location.",
+      thinkingConfig: deepThinking ? { thinkingBudget: 32768 } : { thinkingBudget: 0 }
+    }
+  });
+  return response.text || "I'm sorry, I couldn't compute that advice.";
+};
+
+export const identifyTool = async (base64Image: string): Promise<{ name: string; confidence: number; category: string; description: string; wdid?: string }> => {
+  const ai = getAI();
+  const response = await ai.models.generateContent({
+    model: 'gemini-3-flash-preview',
+    contents: {
+      parts: [
+        { inlineData: { data: base64Image, mimeType: 'image/jpeg' } },
+        { text: "Identify surgical tool or warehouse tag. Return JSON with name, confidence, category, description. If it looks like a warehouse tag, try to extract 'wdid'." }
+      ]
+    },
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          name: { type: Type.STRING },
+          confidence: { type: Type.NUMBER },
+          category: { type: Type.STRING },
+          description: { type: Type.STRING },
+          wdid: { type: Type.STRING }
+        }
+      }
+    }
+  });
+  return JSON.parse(response.text || '{}');
+};
